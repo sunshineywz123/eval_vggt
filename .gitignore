@@ -1,0 +1,13 @@
+*.txt
+*.pcd
+*.ply
+*.npy
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.bmp
+*.tiff
+*.ico
+*.webp
+vggt_ba_sparse_sample/

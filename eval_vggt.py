@@ -368,7 +368,7 @@ def main():
     vggt_pcd.points = o3d.utility.Vector3dVector(scale_vggt_points)
     vggt_pcd.colors = vggt_points_pcd.colors
     o3d.io.write_point_cloud("vggt_points.ply", vggt_pcd)
-    o3d.io.write_point_cloud("images_1725782004699999905.ply", gt_pcd)
+    o3d.io.write_point_cloud("gt_pcd_images_1725782004699999905.ply", gt_pcd)
     down_sample_vggt_pcd = vggt_pcd.voxel_down_sample(0.2)
     down_sample_vggt_pcd.paint_uniform_color([0, 0, 1])
 

@@ -1,8 +1,17 @@
 #!/bin/bash
+conda activate torch_env_cuda
 # python colmapbin2npy.py
 # python ply2npy.py
-vggt_point=./sample/result_K.ply
-vggt_pose=./sample/camera_poses_frame.npy
+#sample vggt ba
+vggt_point=./vggt_ba_sparse_sample/points.ply
+vggt_pose=./vggt_ba_sparse_sample/colmap_poses_20.npy
+#df_sfm
+# conda activate torch_env_cuda
+# vggt_point=./df_sfmout_sample/colmap_points.ply
+# vggt_pose=./df_sfmout_sample/colmap_poses_20.npy
+#pi3 K
+# vggt_point=./sample/result_K.ply
+# vggt_pose=./sample/camera_poses_frame.npy
 #with K
 # vggt_point=./sample/result_K.npy
 # vggt_pose=./sample/camera_poses_frame.npy
