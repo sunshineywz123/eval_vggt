@@ -3,11 +3,12 @@ import numpy as np
 import open3d as o3d
 import os
 import re
+from tqdm import tqdm
 
-from ITo3D_inf.scene import Scene
-from ITo3D_inf.ito3d_utils.graphics_utils import focal2fov, fov2focal
-from ITo3D_inf.scene.cameras import Camera
-from utils import array_to_video
+# from ITo3D_inf.scene import Scene
+# from ITo3D_inf.ito3d_utils.graphics_utils import focal2fov, fov2focal
+# from ITo3D_inf.scene.cameras import Camera
+# from utils import array_to_video
 import threading  
 import shutil
 
@@ -36,7 +37,7 @@ def load_images(rgb_path, depth_path, data_type="png", scale=0.1):
     
     if data_type == "png":
         depth = cv2.imread(depth_path, cv2.IMREAD_UNCHANGED)  
-        depth = depth.astype(np.float32) / 1000.0  # 将深度值转换为米
+        depth = depth.astype(np.float32) / 100.0  # 将深度值转换为米
     elif data_type == "exr":
         depth = cv2.imread(depth_path, cv2.IMREAD_ANYCOLOR | cv2.IMREAD_ANYDEPTH)
     if depth is None:
@@ -534,6 +535,7 @@ def display_point_cloud_with_poses(point_cloud=None, poses=None):
         geometries.append(line_set)
 
     # 使用线程来显示几何体
+    # breakpoint()
     threading.Thread(target=o3d.visualization.draw_geometries, args=(geometries,)).start()  # 修改此行
 
 def warp_affine(poses, first_wide_img, first_wide_depth, focus, render_focus, render_h, render_w, output_dir="output"):
@@ -658,18 +660,33 @@ def extract_index(filename):
         return int(match.group(1))
     return -1
 
+def read_pose_matrix(file_path):
+    """读取单个4x4姿态矩阵"""
+    with open(file_path, 'r') as file:
+        lines = file.readlines()
+
+    matrix = []
+    for line in lines:
+        if line.strip():
+            row = [float(x) for x in line.strip().split()]
+            matrix.append(row)
+
+    return np.array(matrix, dtype=np.float32)
+
 import argparse 
 
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Process panorama and depth images.")
-    parser.add_argument('--rgb_dir', type=str, default="./test_gen_0114/re10k_first_gen/", help='Path to the panorama images directory')
-    parser.add_argument('--depth_dir', type=str, default="./test_gen_0114/re10k_first_gen_depth/", help='Path to the depth images directory')
-    parser.add_argument('--output_path', type=str, default="./output_wide_test", help='Path to the output directory')
-    args = parser.parse_args()  
-    rgb_dir = args.rgb_dir 
-    depth_dir = args.depth_dir 
-    output_path = args.output_path 
+    parser.add_argument('--rgb_dir', type=str, default="datasets/example_scene1/images", help='Path to the panorama images directory')
+    parser.add_argument('--depth_dir', type=str, default="datasets/example_scene1/depth", help='Path to the depth images directory')
+    parser.add_argument('--pose_dir', type=str, default="datasets/example_scene1/poses", help='Path to the pose files directory')
+    parser.add_argument('--output_path', type=str, default="datasets/example_scene1/output", help='Path to the output directory')
+    args = parser.parse_args()
+    rgb_dir = args.rgb_dir
+    depth_dir = args.depth_dir
+    pose_dir = args.pose_dir
+    output_path = args.output_path
 
     data_type = "png"  # exr
 
@@ -683,16 +700,17 @@ if __name__ == "__main__":
     if not os.path.exists(output_path):
         os.makedirs(output_path)
 
-    rgb_files = sorted([f for f in os.listdir(rgb_dir) if f.endswith('.png')], key=extract_index)
-    depth_files = sorted([f for f in os.listdir(depth_dir) if f.endswith('.png')], key=extract_index)
+    rgb_files = sorted([f for f in os.listdir(rgb_dir) if f.endswith('.jpg')], key=extract_index)
+    depth_files = sorted([f for f in os.listdir(depth_dir) if f.endswith('.jpg') or f.endswith('.png')], key=extract_index)
 
-    for rgb_file, depth_file in zip(rgb_files, depth_files):
+    # breakpoint()
+    for rgb_file, depth_file in tqdm(zip(rgb_files, depth_files),desc="Processing images"):
         # idx = int(rgb_file.split("_")[-1].split(".")[0])
         idx = extract_index(rgb_file)
         print("idx=== ", idx, rgb_file, depth_file)
 
-        if idx !=1:
-            continue
+        # if idx !=1:
+        #     continue
 
         cur_output_path = os.path.join(output_path, f"{idx}")
         if not os.path.exists(cur_output_path):
@@ -704,18 +722,19 @@ if __name__ == "__main__":
         rgb, depth = load_images(rgb_path, depth_exr_path, data_type=data_type)
         point_cloud, radius, focus = create_point_cloud(rgb, depth, filter_max_depth=100, fovx=original_fovx)
 
-        render_focus = focus * 0.7
-        render_fovx = focal2fov(render_focus, render_w)/np.pi*180
-        render_fovy = focal2fov(render_focus, render_h)/np.pi*180
-        print(f"render_fovx: {render_fovx}, render_fovy: {render_fovy}, render_focus: {render_focus}")
-        poses = create_curved_trajectory_with_poses_forward_backward_circle_wide(depth, delta_fov=(original_fovx-render_fovx), num_circle=num_circle, two_layer_flag=False)
+        # render_focus = focus * 0.7
+        # render_fovx = focal2fov(render_focus, render_w)/np.pi*180
+        # render_fovy = focal2fov(render_focus, render_h)/np.pi*180
+        # print(f"render_fovx: {render_fovx}, render_fovy: {render_fovy}, render_focus: {render_focus}")
+        # poses = create_curved_trajectory_with_poses_forward_backward_circle_wide(depth, delta_fov=(original_fovx-render_fovx), num_circle=num_circle, two_layer_flag=False)
         # poses = create_curved_trajectory_with_poses_forward_backward_rotation(depth, delta=60)
-
-        if debug_flag:
-            display_point_cloud_with_poses(point_cloud, poses)
-
-        warp_imgs, warp_poses = warp_affine(poses, rgb, depth, focus, render_focus, render_h, render_w, output_dir=cur_output_path)
-        render_point_cloud_with_gs(poses, rgb, depth, focus, render_focus, render_h, render_w, warp_imgs, warp_poses, use_gs_opt=use_gs_opt, output_dir=cur_output_path)
-
-        replace_start_end_frames_by_warp_imgs(num_circle=num_circle, output_dir=cur_output_path, num_images=46)
-
+        
+        # 读取pose_dir下所有txt文件
+        pose_files = sorted([f for f in os.listdir(pose_dir) if f.endswith('.txt')], key=extract_index)
+        poses = []
+        for pose_file in pose_files:
+            pose_matrix = read_pose_matrix(os.path.join(pose_dir, pose_file))
+            poses.append((pose_matrix[:3,:3], pose_matrix[:3,3]))  # 添加(旋转矩阵, 平移向量)元组
+        
+        # breakpoint()
+        display_point_cloud_with_poses(point_cloud, poses)
