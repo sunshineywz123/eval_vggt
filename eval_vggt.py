@@ -448,7 +448,7 @@ def main():
         "--save_combined_ply", type=str, default="combined_vis.ply",
         help="保存当前可视化(所展示的)点云合并结果PLY文件路径")
     parser.add_argument(
-        "--colorbar_image", type=str, default="C:/Users/Administrator/Pictures/Screenshots/color.png",
+        "--colorbar_image", type=str, default="colorbar.jpg",
         help="自定义颜色条图片路径(横向渐变)。为空则使用OpenCV JET")
     args = parser.parse_args()
 
