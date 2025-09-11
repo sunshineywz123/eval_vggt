@@ -13,6 +13,34 @@ import struct  # 添加struct模块用于读取二进制数据
 import lzf
 import cv2
 # import xrange
+# --- 新增: 自定义颜色条支持 ---
+def load_colorbar_lut(colorbar_path: str, num_samples: int = 256):
+    """
+    从横向颜色条图片生成 LUT (num_samples,3)  RGB, 取纵向平均并线性重采样
+    """
+    img = cv2.imread(colorbar_path, cv2.IMREAD_COLOR)
+    if img is None:
+        raise FileNotFoundError(f"无法读取颜色条图片: {colorbar_path}")
+    # 纵向平均得到 (W,3) BGR
+    line = img.mean(axis=0)  # (W,3)
+    # 重采样到 num_samples
+    line_rs = cv2.resize(line[np.newaxis, :, :], (num_samples, 1), interpolation=cv2.INTER_LINEAR)[0]
+    # BGR->RGB 并归一化
+    lut = line_rs[:, ::-1].astype(np.float32) / 255.0
+    return lut  # (num_samples,3)
+
+def map_intensity_to_colors(v_norm: np.ndarray, lut: np.ndarray):
+    """
+    v_norm: (N,) 已归一化到[0,1]
+    lut: (K,3)
+    """
+    K = lut.shape[0]
+    idx_f = v_norm * (K - 1)
+    idx0 = np.floor(idx_f).astype(np.int32)
+    idx1 = np.clip(idx0 + 1, 0, K - 1)
+    w = (idx_f - idx0).reshape(-1, 1)
+    colors = (1 - w) * lut[idx0] + w * lut[idx1]
+    return colors
 T_car_cam30 = np.array([[0.010250449180603028, -0.002587662311270833,0.9999440312385559,1.8933300971984864],
                          [-0.9998489022254944,0.014012297615408898,0.01028573326766491, 0.07641089707612992],
                          [-0.014038133434951306,-0.999898374080658,-0.002443637466058135,1.2840501070022584]])
@@ -416,6 +444,12 @@ def main():
         "--pcd_format", type=str, default="pcd", 
         choices=["pcd","pts"], 
     )
+    parser.add_argument(
+        "--save_combined_ply", type=str, default="combined_vis.ply",
+        help="保存当前可视化(所展示的)点云合并结果PLY文件路径")
+    parser.add_argument(
+        "--colorbar_image", type=str, default="C:/Users/Administrator/Pictures/Screenshots/color.png",
+        help="自定义颜色条图片路径(横向渐变)。为空则使用OpenCV JET")
     args = parser.parse_args()
 
     gt_pose_file = args.gt_pose
@@ -480,6 +514,10 @@ def main():
     # print("align_pose: ")
     # cout(transform_point.T)
 
+    custom_lut = None
+    if args.colorbar_image:
+        custom_lut = load_colorbar_lut(args.colorbar_image, num_samples=512)
+        print(f"[info] 使用自定义颜色条: {args.colorbar_image}, LUT大小={len(custom_lut)}")
 
     #获得每一帧的图像所对应的gt点云  相对于第一帧
     print("get gt point cloud and extract ground points...")
@@ -528,10 +566,12 @@ def main():
         else:
             v = (intens - i_min) / rng   # 0~1
 
-        gray = (v * 255).astype(np.uint8).reshape(-1, 1)   # (N,1)
-        color_bgr = cv2.applyColorMap(gray, cv2.COLORMAP_JET)  # (N,1,3) BGR
-        color_bgr = color_bgr.reshape(-1, 3)
-        colors = color_bgr[:, ::-1].astype(np.float32) / 255.0  # 转 RGB & 归一化
+        if custom_lut is not None:
+            colors = map_intensity_to_colors(v, custom_lut)  # (N,3) RGB 已归一化
+        else:
+            gray = (v * 255).astype(np.uint8).reshape(-1, 1)   # (N,1)
+            color_bgr = cv2.applyColorMap(gray, cv2.COLORMAP_JET).reshape(-1, 3)  # BGR
+            colors = color_bgr[:, ::-1].astype(np.float32) / 255.0  # 转RGB
 
         tmp_pcd = o3d.geometry.PointCloud()
         tmp_pcd.points = o3d.utility.Vector3dVector(points)
