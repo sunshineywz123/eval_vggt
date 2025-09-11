@@ -7,11 +7,12 @@ from scipy.spatial.transform import Slerp
 import open3d as o3d
 import glob
 import json
-# import CSF
 import math
-
-
-
+import struct  # 添加struct模块用于读取二进制数据
+# import CSF
+import lzf
+import cv2
+# import xrange
 T_car_cam30 = np.array([[0.010250449180603028, -0.002587662311270833,0.9999440312385559,1.8933300971984864],
                          [-0.9998489022254944,0.014012297615408898,0.01028573326766491, 0.07641089707612992],
                          [-0.014038133434951306,-0.999898374080658,-0.002443637466058135,1.2840501070022584]])
@@ -90,6 +91,7 @@ def get_data_gt_poses(gt_file):
             pose_matrix[:,:3] = R_w_car @ R_car_cam
             pose_matrix[:,3]  = R_w_car @ t_car_cam + t_w_car
             poses.append(pose_matrix)
+    # breakpoint()
     return np.array(timestamps), np.array(poses)
 
 def binary_search_nearest(timestamps, target_timestamp):
@@ -220,15 +222,180 @@ def segment_ground(pcd,
 
 
 def project_lida2camera(lidar_pcd, img, K, T_cam_lidar):    
-
-
     pass
-def main():
+numpy_pcd_type_mappings = [(np.dtype('float32'), ('F', 4)),
+                           (np.dtype('float64'), ('F', 8)),
+                           (np.dtype('uint8'), ('U', 1)),
+                           (np.dtype('uint16'), ('U', 2)),
+                           (np.dtype('uint32'), ('U', 4)),
+                           (np.dtype('uint64'), ('U', 8)),
+                           (np.dtype('int16'), ('I', 2)),
+                           (np.dtype('int32'), ('I', 4)),
+                           (np.dtype('int64'), ('I', 8))]
+numpy_type_to_pcd_type = dict(numpy_pcd_type_mappings)
+pcd_type_to_numpy_type = dict((q, p) for (p, q) in numpy_pcd_type_mappings)
+
+def build_dtype(metadata):
+    """ Build numpy structured array dtype from pcl metadata.
+
+    Note that fields with count > 1 are 'flattened' by creating multiple
+    single-count fields.
+
+    *TODO* allow 'proper' multi-count fields.
+    """
+    fieldnames = []
+    typenames = []
+    for f, c, t, s in zip(metadata['FIELDS'],
+                          metadata['COUNT'],
+                          metadata['TYPE'],
+                          metadata['SIZE']):
+        np_type = pcd_type_to_numpy_type[(t, s)]
+        if c == 1:
+            fieldnames.append(f)
+            typenames.append(np_type)
+        else:
+            fieldnames.extend(['%s_%04d' % (f, i) for i in range(c)])
+            typenames.extend([np_type]*c)
+    dtype = np.dtype(list(zip(fieldnames, typenames)))
+    return dtype
+def parse_binary_compressed_pc_data(f, dtype, metadata):
+    """ Parse lzf-compressed data.
+    Format is undocumented but seems to be:
+    - compressed size of data (uint32)
+    - uncompressed size of data (uint32)
+    - compressed data
+    - junk
+    """
+    fmt = 'II'
+    compressed_size, uncompressed_size =\
+        struct.unpack(fmt, f.read(struct.calcsize(fmt)))
+    compressed_data = f.read(compressed_size)
+    # TODO what to use as second argument? if buf is None
+    # (compressed > uncompressed)
+    # should we read buf as raw binary?
+    buf = lzf.decompress(compressed_data, uncompressed_size)
+    if len(buf) != uncompressed_size:
+        raise IOError('Error decompressing data')
+    # the data is stored field-by-field
+    pc_data = np.zeros(metadata['WIDTH'], dtype=dtype)
+    ix = 0
+    for dti in range(len(dtype)):
+        dt = dtype[dti]
+        bytes = dt.itemsize * metadata['WIDTH']
+        column = np.frombuffer(buf[ix:(ix+bytes)], dt)
+        pc_data[dtype.names[dti]] = column
+        ix += bytes
+    return pc_data
+
+def read_pcd_binary(pcd_file):
+    # pcd = pypcd.PointCloud.from_path(pcd_file)
+    # print(pcd)
+    with open(pcd_file, 'rb') as f:
+        # 读取pcd文件头信息
+        header_dict = {}
+        while True:
+            line = f.readline().decode('utf-8').strip()
+            key, value = line.split(" ", 1)
+            header_dict[key] = value
+            if key in ('FIELDS', 'TYPE'):
+                header_dict[key] = value.split()
+            if key in ('SIZE', 'COUNT'):
+                header_dict[key] = map(int, value.split())
+                # header_dict[key] = [int(i) for i in value.split()]
+            elif key in ('WIDTH', 'HEIGHT', 'POINTS'):
+                header_dict[key] = int(value)
+            elif key == 'VIEWPOINT':
+                header_dict[key] = map(float, value.split())
+                # header_dict[key] = [float(i) for i in value.split()]
+            if line.startswith("DATA"):
+                break
+
+        if header_dict['DATA'] == 'binary_compressed':
+
+            # 从文件内容中读取三维坐标点云数据
+            # dtype = np.dtype([('x', np.float32), ('y', np.float32), ('z', np.float32), ('intensity', np.uint8),
+            #                   ('ring', np.uint16), ('timestamp', np.float64)])
+            dtype = build_dtype(header_dict)  # 根据头信息构建数据类型
+            data = parse_binary_compressed_pc_data(f, dtype, header_dict)  # 解析压缩的点云数据
+            points = []  # 初始化点列表
+            for id, p in enumerate(data):  # 遍历每个点的数据
+                x, y, z, i = p[0], p[1], p[2], p[3]  # 提取x, y, z, intensity
+                r = math.sqrt(x ** 2 + y ** 2 + z ** 2) * i  # 计算距离并乘以强度
+                points.append(np.array([x, y, z, i, r]))  # 添加到点列表
+            points = np.array(points)  # 转换为numpy数组
+            isnan = np.isnan(points[:, :3])  # 检查xyz是否有NaN
+            points = np.delete(points, np.where(isnan)[0], axis=0)  # 删除包含NaN的点
+
+    return points
+
+
+def read_data(path):
+    for i in os.listdir(path):
+        if i.split('.')[-1] == "png":
+            file = os.path.join(path, i)
+            print(file)
+            data = cv2.imread(file, cv2.IMREAD_GRAYSCALE)
+            print(data)
+            print(np.unique(data), data.shape)
+        if i.split('.')[-1] == 'pcd':
+            file = os.path.join(path, i)
+            read_pcd_binary(file)
+
+def load_pts(file_path):
+    """读取包含intensity信息的PCD文件"""
+    points = []
+    intensities = []
+    pcd = o3d.geometry.PointCloud()
+    # VERSION 0.7
+    # FIELDS x y z intensity ring timestamp
+    # SIZE 4 4 4 4 2 8
+    # TYPE F F F F U F
+    # COUNT 1 1 1 1 1 1
+    # WIDTH 98800
+    # HEIGHT 1
+    # VIEWPOINT 0 0 0 1 0 0 0
+    # POINTS 98800
+    # FORMAT = '<4fHd'
+    FORMAT = '<4fHd'  # 小端格式：4个float(4字节) + 1个unsigned short(2字节) + 1个double(8字节)
+    POINT_SIZE = struct.calcsize(FORMAT)  # 26字节
     
+    with open(file_path, 'rb') as fin:
+        idx = 0
+        while True:
+            data = fin.read(POINT_SIZE)
+            if not data:
+                break
+            if len(data) != POINT_SIZE:
+                print(f"警告: 文件末尾处数据不完整，跳过最后 {len(data)} 字节")
+                break
+            # 解包数据：x, y, z, intensity, ring, time
+            x, y, z, intensity,_,_ = struct.unpack(FORMAT, data)
+            points.append([x, y, z])
+            intensities.append(intensity)
+            idx += 1
+    
+    # 创建点云对象
+    pcd.points = o3d.utility.Vector3dVector(np.array(points))
+    
+    # 根据intensity着色
+    intensities = np.array(intensities)
+    # 将intensity归一化到[0,1]范围
+    if len(intensities) > 0:
+        intensity_normalized = (intensities - intensities.min()) / (intensities.max() - intensities.min() + 1e-8)
+        # 使用热力图着色：低intensity为蓝色，高intensity为红色
+        colors = np.zeros((len(points), 3))
+        colors[:, 0] = intensity_normalized  # 红色通道
+        colors[:, 2] = 1 - intensity_normalized  # 蓝色通道
+        pcd.colors = o3d.utility.Vector3dVector(colors)
+    
+    print(f"加载了 {len(points)} 个点")
+    return pcd
+
+def main():
     
     DISPLAY_GROUD = False;
     """
-    python3 eval_vggt.py --gt_pose ./backend-pose-vehicle.txt --gt_lidar ./top_center_lidar --vggt_point ./images_1725782004699999905_30.npy --vggt_pose ./images_1725782004699999905_pose_30.npy --vggt_img ./images_1725782004699999905
+    python3 eval_vggt.py --gt_pose ./backend-pose-vehicle.txt --gt_lidar ./top_center_lidar --vggt_point ./images_1725782004699999905_30.npy --vggt_pose ./images_1725782004699999905_pose_30.npy --vggt_img ./images_1725782004699999905 --pcd_format pts
     """
     parser = argparse.ArgumentParser(description="evalue vggt with gt")
     parser.add_argument(
@@ -237,13 +404,17 @@ def main():
     parser.add_argument(
         "--gt_lidar", type=str, default="", help="lidar pcd folder")
     parser.add_argument(
-        "--vggt_point", type=str, default="", help="vggt point cloud file(.npy format)"
+        "--vggt_point", type=str, default="", help="vggt point cloud file(.ply or .npy format)"
     )
     parser.add_argument(
         "--vggt_pose", type=str, default="", help="vggt pose(.npy format)"
     )
     parser.add_argument(
         "--vggt_img", type=str, default="", help="vggt img folder"
+    )
+    parser.add_argument(
+        "--pcd_format", type=str, default="pcd", 
+        choices=["pcd","pts"], 
     )
     args = parser.parse_args()
 
@@ -252,6 +423,7 @@ def main():
     vggt_points_file = args.vggt_point
     vggt_pose_file = args.vggt_pose
     vggt_img = args.vggt_img
+    pcd_format = args.pcd_format
 
     if gt_pose_file =="" or gt_lidar_folder == "" or vggt_points_file=="":
         print ("usage: python3 eval_vggt.py --gt_pose /path --gt_lidar /path --vggt_result /path")
@@ -260,15 +432,28 @@ def main():
     if not os.path.exists(img_pcd_file):
         print(img_pcd_file)
         os.makedirs(img_pcd_file)
-    image_names = [int(img.split('.')[-2].split('/')[-1]) for img in glob.glob(os.path.join(vggt_img, "*"))]
+    # 修复Windows路径分隔符问题
+    image_files = glob.glob(os.path.join(vggt_img, "*"))
+    image_names = []
+    for img in image_files:
+        # 使用os.path.basename获取文件名，然后提取时间戳
+        filename = os.path.basename(img)
+        # 去除文件扩展名，获取时间戳部分
+        timestamp_str = os.path.splitext(filename)[0]
+        try:
+            image_names.append(int(timestamp_str))
+        except ValueError:
+            print(f"警告: 无法解析文件名中的时间戳: {filename}")
+            continue
     image_names.sort()
     print("Load gt pose....")
     vggt_time = image_names  
     # all T_world_cam
     gt_tt, gt_poses = get_data_gt_poses(gt_pose_file)
-    
-    # vggt gt pose 
-    vggt_gt_pose_w = interpolate_pose(gt_tt, gt_poses, vggt_time,)
+
+    # breakpoint()
+    # vggt gt pose
+    vggt_gt_pose_w = interpolate_pose(gt_tt, gt_poses, vggt_time)
     #  vggt gt pose ,T_cam0_cami
     vggt_gt_pose = convert_camera_pose2_first(vggt_gt_pose_w)
 
@@ -312,8 +497,10 @@ def main():
         index = binary_search_nearest(lidar_gt_tt, img_t)
         # 获取对应的雷达时间戳
         pcd_t = lidar_gt_tt[index]
-        # 构造对应的点云文件路径
-        close_pcd_file = gt_lidar_folder + "/"+str(pcd_t)+".pcd"
+        # 构造对应的点云文件路径，根据格式选择扩展名
+        file_extension = ".pcd" if pcd_format == "pcd" else ".pts"
+        close_pcd_file = os.path.join(gt_lidar_folder, str(pcd_t) + file_extension)
+        
         # 获取该时刻的相机位姿(世界坐标系到相机坐标系的变换)
         close_pcd_pose = interpolate_pose(gt_tt,gt_poses, pcd_t)[0]  # T_w_cam
         # 计算两个时刻相机之间的相对变换
@@ -322,8 +509,50 @@ def main():
         T_cami_lidar= matrix3x4_matmul(delta_T, T_cam30_lidar)  # T_cam(img_t)_lidar(t)
         # 计算第一帧相机到当前雷达的变换
         T_cam0_lidar = matrix3x4_matmul(vggt_gt_pose[i], T_cami_lidar)
-        # 读取点云文件
-        tmp_pcd = o3d.io.read_point_cloud(close_pcd_file)
+        
+        # tmp_pcd = load_pts(close_pcd_file)
+
+        if 1:
+            pcd_np = read_pcd_binary(close_pcd_file)   # (N,5): x y z intensity r
+            # print(f"成功读取intensity信息: {close_pcd_file}")
+
+        points = pcd_np[:, :3]          # (N,3)
+        intens = pcd_np[:, 3].astype(np.float32)
+
+        # 归一化
+        i_min = intens.min()
+        i_max = intens.max()
+        rng = i_max - i_min
+        if rng < 1e-6:
+            v = np.zeros_like(intens)
+        else:
+            v = (intens - i_min) / rng   # 0~1
+
+        gray = (v * 255).astype(np.uint8).reshape(-1, 1)   # (N,1)
+        color_bgr = cv2.applyColorMap(gray, cv2.COLORMAP_JET)  # (N,1,3) BGR
+        color_bgr = color_bgr.reshape(-1, 3)
+        colors = color_bgr[:, ::-1].astype(np.float32) / 255.0  # 转 RGB & 归一化
+
+        tmp_pcd = o3d.geometry.PointCloud()
+        tmp_pcd.points = o3d.utility.Vector3dVector(points)
+        tmp_pcd.colors = o3d.utility.Vector3dVector(colors)
+        # # print(f"成功读取intensity信息: {close_pcd_file}")
+        # o3d.io.write_point_cloud("test.ply", tmp_pcd)
+        # import ipdb;ipdb.set_trace()
+        # # 根据文件格式选择读取方法
+        # if pcd_format == "pts":
+        #     # 使用load_pts函数读取包含intensity的二进制文件
+        #     try:
+        #         tmp_pcd = load_pts(close_pcd_file)
+        #         print(f"成功读取intensity信息: {close_pcd_file}")
+        #     except Exception as e:
+        #         print(f"警告：无法读取intensity信息 ({e})，使用默认方法读取 {close_pcd_file}")
+        #         tmp_pcd = o3d.io.read_point_cloud(close_pcd_file)
+        # else:
+        #     # 使用标准方法读取PCD文件
+        #     tmp_pcd = o3d.io.read_point_cloud(close_pcd_file)
+        #     print(f"读取标准PCD文件: {close_pcd_file}")
+        
         # 将点云数据转换为numpy数组
         points = np.array(tmp_pcd.points)   # nx3
         # 将点云转换到相机坐标系下
@@ -344,16 +573,21 @@ def main():
         # 将变换后的点云添加到GT点云中
         gt_pcd = gt_pcd + tmp_pcd
 
-   
     down_sample_gt_pcd = gt_pcd.voxel_down_sample(0.2)
-    down_sample_gt_pcd.paint_uniform_color([1, 0, 0])
+    # 注释掉原来的uniform颜色设置，保持intensity着色
+    # down_sample_gt_pcd.paint_uniform_color([1, 0, 0])
+    
     gt_abcd, gt_groud_pcd, gt_no_ground_pcd = segment_ground(down_sample_gt_pcd,
                                                     distance_threshold=0.1,
                                                     ransac_n=3,num_iterations=5000)
     print(f"gt_Plane equation: {gt_abcd[0]:.2f}x + {gt_abcd[1]:.2f}y + {gt_abcd[2]:.2f}z + {gt_abcd[3]:.2f} = 0")
     normal_gt = np.array(gt_abcd[:3])
-    gt_groud_pcd.paint_uniform_color([1.0, 0, 0])
-    gt_no_ground_pcd.paint_uniform_color([0, 1, 0])
+    
+    # 为地面和非地面点云设置不同的颜色，但保持intensity信息
+    if len(gt_groud_pcd.colors) == 0:
+        gt_groud_pcd.paint_uniform_color([1.0, 0, 0])
+    if len(gt_no_ground_pcd.colors) == 0:
+        gt_no_ground_pcd.paint_uniform_color([0, 1, 0])
 
    
 
@@ -404,7 +638,7 @@ def main():
 
     # 获取渲染选项并设置点大小
     render_option = vis.get_render_option()
-    render_option.point_size = 1.0
+    render_option.point_size = 2.0
 
     # 运行可视化
     vis.run()
